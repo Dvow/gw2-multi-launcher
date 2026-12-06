@@ -514,6 +514,10 @@ Local\\%s
 kx_proxy_pipe=%s	
 {"pid":%s,"owner":%s,"proxy":	
 # src/app.cppm
+A WeGame account's game needs its game folder to itself, and another GW2 is using it. Close the other games from this folder, then launch again.	WeGame 账号的游戏需要独占它的游戏文件夹，但另一个激战2正在使用它。请关闭从这个文件夹启动的其他游戏，然后再次启动。
+Another GW2 is using this game folder and keeps it to itself: a WeGame account's game, or one started outside this launcher. Close it, then launch again.	另一个激战2正在独占使用这个游戏文件夹：WeGame 账号的游戏，或在本启动器之外启动的游戏。请关闭它，然后再次启动。
+GW2 could not be set up to share its game files with your other games. Close this client, then launch again.	无法让激战2与你的其他游戏共享游戏文件。请关闭此客户端，然后再次启动。
+GW2 could not be started (error 1053). Check your antivirus or reinstall the launcher, then launch again.	无法启动激战2（错误 1053）。请检查杀毒软件或重新安装启动器，然后再次启动。
 --steam-session	
 A GW2 update is available. Close this installation's game clients, then launch again.	激战2有可用更新。请关闭此安装位置的游戏客户端，然后重新启动。
 A client exited before all accounts finished launching.	在所有账号完成启动前，有一个客户端退出了。
@@ -694,6 +698,7 @@ steam.exe
 username	
 warn	
 # native/Host.cppm
+\\Gw2.dat\\Lock.dat	
 -dat %s	
 -dll-%016llx-	
 -image -dat %s	
@@ -853,6 +858,10 @@ user_code
 verification_uri	
 verification_uri_complete	
 # src/game.cppm
+33 DB 48 8D 4C 24 30 4C 8B CE 48 89 5C 24 20 BA 03 00 00 00 41 B8 01 00 00 00 E8	
+48 89 44 24 ? BA 23 00 00 00 48 8D 44 24 ? 41 B8 03 00 00 00 48 89 44 24 20 E8	
+4C 8D 05 ? ? ? ? 48 8D ? ? 48 8D 4C 24 30 E8 ? ? ? ? BA 01 00 00 00 48 8D ? ? E8 ? ? ? ?	
+4C 8D 05 ? ? ? ? 48 8D ? ? ? ? ? 48 8D 4C 24 30 E8 ? ? ? ? BA 01 00 00 00 48 8D ? ? ? ? ? E8 ? ? ? ?	
 /latest64/101	
 /latest64/111	
 0F B6 05 ? ? ? ? C3	

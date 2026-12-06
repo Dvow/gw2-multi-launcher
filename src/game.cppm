@@ -30,6 +30,16 @@ struct PatchHost {
     std::string_view host, latest;
     bool china{};
 };
+// The Chinese client keeps Gw2.dat as a folder of 1 MiB chunk files. GW2 opens that folder's
+// Lock.dat and each chunk file with sharing mode 0 whatever -shareArchive says, so a second game
+// on the same folder failed: "Unable To Open Archive File", or a patch window stuck on
+// "Downloading 0KB" (kx-ida-scripts Knowledge/launcher.json archive_folder_lock, China 188825 to
+// 210362). These are the flag immediates of those file opens, each the imm32 of a `mov edx, imm`
+// before a call to GW2's one file-open function: the two Lock.dat opens (3: read/write) and the
+// chunk open (0x23: read/write, overlapped). The helper sets them before the game runs.
+struct ArchiveShareSites {
+    std::array<std::uint32_t, 3> flags{}; // RVA of each immediate: lock, lock, chunk.
+};
 struct Layout {
     std::uint32_t timestamp{}, imageSize{}, build{}, context{}, contextTable{}, login{};
     std::uint32_t launcher{}, launcherTable{}, connection{}, play{}, tokenLogin{}, tokenSubmit{},
@@ -357,6 +367,40 @@ class Image {
         require(global != china);
         return china ? PatchHost{"assetcdn.111.cgw2.com", "/latest64/111", true}
                      : PatchHost{"assetcdn.101.arenanetworks.com", "/latest64/101", false};
+    }
+    // The folder archive's file-open flags (ArchiveShareSites). Each site must be the only match,
+    // the lock opens must name L"Lock.dat", and all three must call the same open function.
+    ArchiveShareSites archiveShareSites() const {
+        constexpr std::string_view lockTail =
+            "33 DB 48 8D 4C 24 30 4C 8B CE 48 89 5C 24 20 BA 03 00 00 00 41 B8 01 00 00 00 E8";
+        // The two lock functions differ only in how far into their object the folder path sits.
+        const std::string longLock = std::string("4C 8D 05 ? ? ? ? 48 8D ? ? ? ? ? 48 8D 4C 24 30 E8 ? ? ? ? "
+                                                 "BA 01 00 00 00 48 8D ? ? ? ? ? E8 ? ? ? ? ") + std::string(lockTail);
+        const std::string shortLock = std::string("4C 8D 05 ? ? ? ? 48 8D ? ? 48 8D 4C 24 30 E8 ? ? ? ? "
+                                                  "BA 01 00 00 00 48 8D ? ? E8 ? ? ? ? ") + std::string(lockTail);
+        constexpr std::string_view chunk =
+            "48 89 44 24 ? BA 23 00 00 00 48 8D 44 24 ? 41 B8 03 00 00 00 48 89 44 24 20 E8";
+        static constexpr unsigned char lockName[] = {'L', 0, 'o', 0, 'c', 0, 'k', 0, '.', 0, 'd', 0, 'a', 0, 't', 0, 0, 0};
+        std::uint32_t open{};
+        const auto call = [&](std::uint32_t at) {
+            const auto target = relative(at, 1, 5);
+            require(!open || target == open);
+            open = target;
+        };
+        ArchiveShareSites result;
+        unsigned slot{};
+        for (const auto &text : {longLock, shortLock}) {
+            const auto site = find(text);
+            const auto name = relative(site, 3, 7);
+            require(std::memcmp(bytes_.data() + raw(name, sizeof(lockName)), lockName, sizeof(lockName)) == 0);
+            const auto at = site + static_cast<std::uint32_t>(pattern(text).size()) - 1;
+            call(at);
+            result.flags[slot++] = at - 10; // BA 03 00 00 00 41 B8 01 00 00 00 E8
+        }
+        const auto site = find(chunk);
+        call(site + static_cast<std::uint32_t>(pattern(chunk).size()) - 1);
+        result.flags[slot] = site + 6; // after 48 89 44 24 xx BA
+        return result;
     }
     std::array<std::string, 3> epicClient() const {
         // EOS option fields keep their relative positions when unrelated locals

@@ -5,6 +5,7 @@ module;
 #include <atomic>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -56,7 +57,7 @@ inline std::string dllDirectories(const std::vector<std::string> &dlls) {
 }
 // game: the executable this launch starts (gamePathFor).
 inline std::unique_ptr<Process> gameRunner(const Catalog &c, [[maybe_unused]] const std::string &game,
-    const std::string &libraryDirectories, bool proxy = false) {
+    const std::string &libraryDirectories, bool proxy = false, [[maybe_unused]] const std::string &hwidProfile = {}) {
     const auto helper = installed(GW2_PROGRAM_FILE ".Host.exe");
     if (!std::filesystem::exists(helper) ||
         !std::filesystem::exists(installed(GW2_PROGRAM_FILE ".Native.dll")))
@@ -95,6 +96,10 @@ inline std::unique_ptr<Process> gameRunner(const Catalog &c, [[maybe_unused]] co
     (void)proxy;
     (void)c;
     (void)libraryDirectories;
+#ifdef GW2_HWID_PROFILE_ENV
+    if (!hwidProfile.empty())
+        env.emplace_back(GW2_HWID_PROFILE_ENV, hwidProfile);
+#endif
     return std::make_unique<Process>(args, env);
 #endif
 }
@@ -118,7 +123,8 @@ class SteamConnection {
                        GW2_PROGRAM_FILE ".Steam"
 #endif
                        ))},
-              {}) {
+              // The helper keeps Steam's CM list here for when Steam's directory cannot be reached.
+              {{"GW2_STEAM_SERVERS", utf8(dataRoot() / "steam-servers.json")}}) {
     }
     void send(unsigned kind, std::span<const unsigned char> fields = {}) {
         if (!outgoing_.bytes.empty() || fields.size() > 65532)
@@ -371,7 +377,41 @@ inline void readControl() {
 // Steam at sign-in (Bridge startSteam): overlay, controller layout, Steam wallet. A launch starts
 // it when it is closed and would sign itself in to this account, then holds the ticket until it
 // has signed in.
+inline std::string takeHwidProfileFromEnvironment() {
+    std::string profile;
+#ifdef GW2_HWID_PROFILE_ENV
+    const auto size = GetEnvironmentVariableA(GW2_HWID_PROFILE_ENV, nullptr, 0);
+    if (size > 1 && size <= 16385) {
+        profile.resize(size - 1);
+        const auto read = GetEnvironmentVariableA(GW2_HWID_PROFILE_ENV, profile.data(), size);
+        if (read != size - 1) profile.clear();
+    }
+    SetEnvironmentVariableA(GW2_HWID_PROFILE_ENV, nullptr);
+    (void)_putenv_s(GW2_HWID_PROFILE_ENV, "");
+#endif
+    return profile;
+}
+template<class StartSteam>
+inline std::pair<std::string, bool> prepareSteamLaunch(StartSteam &&startSteam) {
+    auto hwidProfile = takeHwidProfileFromEnvironment();
+    const bool started = std::forward<StartSteam>(startSteam)();
+    return {std::move(hwidProfile), started};
+}
 namespace steam_app {
+inline bool launchExecutable(const std::filesystem::path &exe, HANDLE *startedProcess = nullptr) {
+    std::wstring command = L"\"" + exe.wstring() + L"\" -silent";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
+            exe.parent_path().c_str(), &startup, &info))
+        return false;
+    CloseHandle(info.hThread);
+    if (startedProcess)
+        *startedProcess = info.hProcess;
+    else
+        CloseHandle(info.hProcess);
+    return true;
+}
 inline DWORD active(const char *name) {
     DWORD value{}, size = sizeof(value);
     return RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", name, RRF_RT_REG_DWORD,
@@ -413,15 +453,7 @@ inline bool start(std::string_view login) {
     auto exe = std::filesystem::path(text("SteamExe")).make_preferred();
     std::error_code error;
     if (exe.empty() || !std::filesystem::is_regular_file(exe, error)) return false;
-    std::wstring command = L"\"" + exe.wstring() + L"\" -silent";
-    STARTUPINFOW startup{sizeof(startup)};
-    PROCESS_INFORMATION info{};
-    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
-            exe.parent_path().c_str(), &startup, &info))
-        return false;
-    CloseHandle(info.hThread);
-    CloseHandle(info.hProcess);
-    return true;
+    return launchExecutable(exe);
 }
 } // namespace steam_app
 #endif
@@ -466,8 +498,12 @@ class SteamSession {
         (void)identityFields.next();
         identityFields.end();
 #ifdef _WIN32
+        // The launcher passed the seed-free v2 profile for this saved account. Consume and remove
+        // it from this broker before starting Steam or the Steam helper, then hand it to the game
+        // helper explicitly.
         // Starting Steam takes about as long as GW2's sign-in form; 45 s covers a slow start.
-        if (steam_app::start(login)) steamWait = SDL_GetTicks() + 45000;
+        auto [hwidProfile, steamStarted] = prepareSteamLaunch([&] { return steam_app::start(login); });
+        if (steamStarted) steamWait = SDL_GetTicks() + 45000;
 #endif
         offset += secretSize;
         auto gameOffset = offset;
@@ -488,7 +524,11 @@ class SteamSession {
         steam->send(3, saved);
         outgoing.bytes.assign(request.bytes.begin() + offset, request.bytes.end());
         request.clear();
+#ifdef _WIN32
+        game = gameRunner(catalog, catalog.gamePath, directories, linuxProxy, hwidProfile);
+#else
         game = gameRunner(catalog, catalog.gamePath, directories, linuxProxy);
+#endif
         std::thread(broker::readControl).detach();
         broker::report(2);
         deadline = SDL_GetTicks() + 100000;

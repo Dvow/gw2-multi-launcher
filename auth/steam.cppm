@@ -13,6 +13,7 @@ module;
 #include <bcrypt.h>
 #include <io.h>
 #include <fcntl.h>
+#include "../native/http_session.hpp"
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -45,6 +46,8 @@ module;
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -622,6 +625,7 @@ struct SteamMessage {
     std::uint64_t steamId{};
     std::uint32_t sessionId{};
     std::uint64_t jobTarget{};
+    std::uint64_t eresult = 2; // The header's default when it names none: Fail.
     std::vector<unsigned char> body;
 };
 
@@ -685,7 +689,7 @@ class WebSocket {
         for (const auto c : std::string_view(GW2_PRODUCT_NAME)) agent.push_back(static_cast<unsigned char>(c));
         for (const auto c : std::string_view(endpoint).substr(0, colon)) host.push_back(static_cast<unsigned char>(c));
         const auto milliseconds = static_cast<int>(limit.count());
-        session_ = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+        session_ = gw2_http::openSession(agent.c_str());
         if (!session_ || !WinHttpSetTimeouts(session_, milliseconds, milliseconds, milliseconds, milliseconds))
             return false;
         connection_ = WinHttpConnect(session_, host.c_str(), static_cast<INTERNET_PORT>(port), 0);
@@ -967,12 +971,15 @@ void handshake(SteamLink &link) {
         throw Failure("The Steam connection could not be secured.", 1015);
     link.secure = true;
 }
-void sendProto(SteamLink &link, std::uint32_t emsg, std::span<const unsigned char> body, std::uint64_t job) {
+// method: the service method a ServiceMethodCall message calls, as "Service.Method#1".
+void sendProto(SteamLink &link, std::uint32_t emsg, std::span<const unsigned char> body, std::uint64_t job,
+    std::string_view method = {}) {
     std::vector<unsigned char> header;
     if (link.steamId) protoFixed64(header, 1, link.steamId);
     if (link.sessionId) protoUint(header, 2, link.sessionId);
     protoFixed64(header, 10, job);
     protoFixed64(header, 11, ~0ull);
+    if (!method.empty()) protoString(header, 12, method);
     std::vector<unsigned char> message;
     appendU32(message, emsg | 0x80000000u);
     appendU32(message, static_cast<std::uint32_t>(header.size()));
@@ -1004,6 +1011,7 @@ SteamMessage decode(std::span<const unsigned char> packet) {
         message.jobTarget = target->number;
     else if (const auto source = findField(header, 10); source && source->wire == 1 && source->number != ~0ull)
         message.jobTarget = source->number;
+    if (const auto result = findField(header, 13); result && result->wire == 0) message.eresult = result->number;
     message.body.assign(packet.begin() + 8 + headerSize, packet.end());
     return message;
 }
@@ -1174,7 +1182,7 @@ HttpReply https(std::wstring path, std::string_view body, bool post) {
     };
     std::wstring agent;
     for (const auto c : std::string_view(GW2_PRODUCT_NAME)) agent.push_back(static_cast<unsigned char>(c));
-    Internet session{WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0)};
+    Internet session{gw2_http::openSession(agent.c_str())};
     if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 5000, 15000, 30000))
         throw Failure("Could not reach Steam. Check your connection and try again.", 1015);
     Internet connection{WinHttpConnect(session.value, L"api.steampowered.com", INTERNET_DEFAULT_HTTPS_PORT, 0)};
@@ -1230,6 +1238,7 @@ HttpReply https(std::string_view path, std::string_view body, bool post) {
     }
     curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, GW2_PRODUCT_NAME);
     curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L); // Steam's directory is asked from a second thread.
     curl_easy_setopt(curl.get(), CURLOPT_HEADERFUNCTION,
         +[](char *data, std::size_t size, std::size_t count, void *context) -> std::size_t {
             const auto length = size * count;
@@ -1263,19 +1272,344 @@ HttpReply https(std::string_view path, std::string_view body, bool post) {
 }
 #endif
 
-std::vector<unsigned char> steamCall(std::string_view method, std::span<const unsigned char> request) {
+// A Steam connection manager (CM) as host:port. Steam's directory calls its TCP protocol
+// "netfilter" and the WebSocket one "websockets".
+struct Server {
+    std::string endpoint;
+    bool webSocket{};
+    bool operator==(const Server &) const = default;
+};
+
+bool validEndpoint(std::string_view endpoint) {
+    const auto colon = endpoint.rfind(':');
+    if (colon == endpoint.npos || colon == 0 || colon > 253) return false;
+    const auto host = endpoint.substr(0, colon), port = endpoint.substr(colon + 1);
+    unsigned number{};
+    const auto parsed = std::from_chars(port.data(), port.data() + port.size(), number);
+    return parsed.ec == std::errc{} && parsed.ptr == port.data() + port.size() && number && number <= 65535 &&
+        std::ranges::all_of(host, [](unsigned char c) { return std::isalnum(c) || c == '.' || c == '-'; });
+}
+std::string jsonText(const nlohmann::json &object, const char *key) {
+    const auto found = object.find(key);
+    return found != object.end() && found->is_string() ? found->get<std::string>() : std::string{};
+}
+void appendNew(std::vector<Server> &servers, std::span<const Server> more) {
+    for (const auto &server : more)
+        if (std::ranges::find(servers, server) == servers.end()) servers.push_back(server);
+}
+// Steam's own list format: [{"endpoint": "host:port", "type": "websockets" | "netfilter"}, ...].
+std::vector<Server> serversFrom(const nlohmann::json &list) {
+    std::vector<Server> servers;
+    if (!list.is_array()) return servers;
+    for (const auto &entry : list) {
+        if (!entry.is_object() || servers.size() == 256) continue;
+        const auto endpoint = jsonText(entry, "endpoint"), type = jsonText(entry, "type");
+        if (!validEndpoint(endpoint) || (type != "websockets" && type != "netfilter")) continue;
+        const Server server{endpoint, type == "websockets"};
+        appendNew(servers, std::span(&server, 1));
+    }
+    return servers;
+}
+nlohmann::json listOf(std::span<const Server> servers) {
+    auto list = nlohmann::json::array();
+    for (const auto &server : servers)
+        list.push_back({{"endpoint", server.endpoint}, {"type", server.webSocket ? "websockets" : "netfilter"}});
+    return list;
+}
+// WebSocket CMs first, port 443 before the others. After two of them fail, the TCP CMs get
+// their turn before the remaining WebSocket ones, so a network that blocks either kind still
+// reaches Steam in time. The list's order within each kind.
+std::vector<Server> connectOrder(std::span<const Server> servers) {
+    std::vector<Server> webSockets, tcp;
+    for (const auto &server : servers) {
+        if (!server.webSocket)
+            tcp.push_back(server);
+        else if (webSocketsAvailable())
+            webSockets.push_back(server);
+    }
+    std::ranges::stable_partition(webSockets, [](const Server &server) { return server.endpoint.ends_with(":443"); });
+    const auto first = webSockets.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(2, webSockets.size()));
+    std::vector<Server> order(webSockets.begin(), first);
+    order.insert(order.end(), tcp.begin(), tcp.end());
+    order.insert(order.end(), first, webSockets.end());
+    return order;
+}
+
+// Steam's port-443 WebSocket CMs, every data centre's two (Hong Kong's three), as its directory
+// listed them on 2026-11-14; all of them answered that day. The last resort, after the
+// directory's list and the saved one. Asia first: a directory request that fails is mostly a
+// mainland China problem (it got through from 7 of 20 China probes on 2026-11-14), and Hong
+// Kong's CMs answered every one of those probes. Any CM takes the logon, however far away.
+constexpr std::string_view builtInServers[] = {
+    "cmp1-hkg1.steamserver.net:443", "cmp2-hkg1.steamserver.net:443", "cmp3-hkg1.steamserver.net:443",
+    "cmp1-tyo3.steamserver.net:443", "cmp2-tyo3.steamserver.net:443", "cmp1-sgp1.steamserver.net:443",
+    "cmp2-sgp1.steamserver.net:443", "cmp1-seo1.steamserver.net:443", "cmp2-seo1.steamserver.net:443",
+    "cmp1-syd1.steamserver.net:443", "cmp2-syd1.steamserver.net:443", "ext1-bom2.steamserver.net:443",
+    "ext2-bom2.steamserver.net:443", "ext1-maa2.steamserver.net:443", "ext2-maa2.steamserver.net:443",
+    "ext1-dxb1.steamserver.net:443", "ext2-dxb1.steamserver.net:443", "cmp1-fra1.steamserver.net:443",
+    "cmp2-fra1.steamserver.net:443", "cmp1-fra2.steamserver.net:443", "cmp2-fra2.steamserver.net:443",
+    "cmp1-ams1.steamserver.net:443", "cmp2-ams1.steamserver.net:443", "cmp1-lhr1.steamserver.net:443",
+    "cmp2-lhr1.steamserver.net:443", "ext1-par1.steamserver.net:443", "ext2-par1.steamserver.net:443",
+    "cmp1-mad1.steamserver.net:443", "cmp2-mad1.steamserver.net:443", "cmp1-sto1.steamserver.net:443",
+    "cmp2-sto1.steamserver.net:443", "cmp1-sto2.steamserver.net:443", "cmp2-sto2.steamserver.net:443",
+    "cmp1-vie1.steamserver.net:443", "cmp2-vie1.steamserver.net:443", "cmp1-waw2.steamserver.net:443",
+    "cmp2-waw2.steamserver.net:443", "cmp1-lax1.steamserver.net:443", "cmp2-lax1.steamserver.net:443",
+    "cmp1-sea1.steamserver.net:443", "cmp2-sea1.steamserver.net:443", "cmp1-ord1.steamserver.net:443",
+    "cmp2-ord1.steamserver.net:443", "cmp1-iad1.steamserver.net:443", "cmp2-iad1.steamserver.net:443",
+    "cmp1-dfw2.steamserver.net:443", "cmp2-dfw2.steamserver.net:443", "cmp1-atl3.steamserver.net:443",
+    "cmp2-atl3.steamserver.net:443", "cmp1-gru1.steamserver.net:443", "cmp2-gru1.steamserver.net:443",
+    "ext1-scl1.steamserver.net:443", "ext2-scl1.steamserver.net:443", "ext1-eze1.steamserver.net:443",
+    "ext2-eze1.steamserver.net:443", "ext1-lim1.steamserver.net:443", "ext2-lim1.steamserver.net:443",
+};
+
+// The CM list Steam's directory last gave this PC and the CM that last took a logon, kept in the
+// file the launcher names in GW2_STEAM_SERVERS. Steam's own client keeps such a list, which is
+// how it still connects where the directory request fails.
+struct SavedList {
+    std::vector<Server> servers;
+    std::optional<Server> last;
+};
+std::filesystem::path savedListFile() {
+#ifdef _WIN32
+    std::wstring value(32768, L'\0');
+    const auto size = GetEnvironmentVariableW(L"GW2_STEAM_SERVERS", value.data(), static_cast<DWORD>(value.size()));
+    if (!size || size >= value.size()) return {};
+    value.resize(size);
+#else
+    const char *value = std::getenv("GW2_STEAM_SERVERS");
+    if (!value || !*value) return {};
+#endif
+    std::filesystem::path file(value);
+    return file.is_absolute() ? file : std::filesystem::path{};
+}
+SavedList readSavedList(const std::filesystem::path &file) {
+    SavedList saved;
+    if (file.empty()) return saved;
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return saved;
+    constexpr std::size_t limit = 256 * 1024;
+    std::string text(limit + 1, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(in.gcount()));
+    if (text.size() > limit) return saved;
+    const auto json = nlohmann::json::parse(text, nullptr, false);
+    if (!json.is_object()) return saved;
+    if (const auto servers = json.find("servers"); servers != json.end()) saved.servers = serversFrom(*servers);
+    if (const auto last = json.find("last"); last != json.end())
+        if (auto one = serversFrom(nlohmann::json::array({*last})); !one.empty()) saved.last = std::move(one.front());
+    return saved;
+}
+// Never destroyed: the directory thread may still hold it while the helper exits.
+std::mutex &savedListMutex() {
+    static auto *mutex = new std::mutex;
+    return *mutex;
+}
+// Best effort: a list that cannot be read or written never fails a sign-in.
+template <class Change> void changeSavedList(const std::filesystem::path &file, Change change) noexcept {
+    if (file.empty()) return;
+    try {
+        std::lock_guard lock(savedListMutex());
+        auto saved = readSavedList(file);
+        change(saved);
+        nlohmann::json json{{"version", 1}, {"servers", listOf(saved.servers)}};
+        if (saved.last) json["last"] = listOf(std::span(&*saved.last, 1)).front();
+        const auto text = json.dump(1);
+        // Two launches may save at once: each writes its own file, then puts it in place.
+        auto temporary = file;
+#ifdef _WIN32
+        temporary += "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+#else
+        temporary += "." + std::to_string(getpid()) + ".tmp";
+#endif
+        std::error_code error;
+        std::filesystem::create_directories(file.parent_path(), error);
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
+            if (!out) {
+                out.close();
+                std::filesystem::remove(temporary, error);
+                return;
+            }
+        }
+        std::filesystem::rename(temporary, file, error);
+        if (error) std::filesystem::remove(temporary, error);
+    } catch (...) {
+    }
+}
+
+std::vector<Server> askDirectory() {
+    const auto reply = https(
+#ifdef _WIN32
+        L"/ISteamDirectory/GetCMListForConnect/v1/?format=json&cellid=0"
+#else
+        "/ISteamDirectory/GetCMListForConnect/v1/?format=json&cellid=0"
+#endif
+        ,
+        {}, false);
+    if (reply.status != 200) return {};
+    const auto json = nlohmann::json::parse(reply.body.begin(), reply.body.end(), nullptr, false);
+    if (!json.is_object()) return {};
+    const auto response = json.find("response");
+    if (response == json.end() || !response->is_object()) return {};
+    const auto list = response->find("serverlist");
+    return list == response->end() ? std::vector<Server>{} : serversFrom(*list);
+}
+// Steam's directory, asked on its own thread, so a request that hangs (13 of 20 China probes
+// timed out on 2026-11-14) holds a launch only for connectSteam's short wait. The list it
+// gives is saved for the next launch, also when this one signed on without it.
+class Directory {
+    struct State {
+        std::mutex mutex;
+        std::condition_variable answered;
+        bool done{};
+        std::vector<Server> servers; // Empty when the request failed.
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+
+  public:
+    explicit Directory(std::filesystem::path file) {
+        std::thread([state = state_, file = std::move(file)] {
+            std::vector<Server> servers;
+            try {
+                servers = askDirectory();
+            } catch (...) {
+            }
+            if (!servers.empty()) changeSavedList(file, [&](SavedList &saved) { saved.servers = servers; });
+            std::lock_guard lock(state->mutex);
+            state->servers = std::move(servers);
+            state->done = true;
+            state->answered.notify_all();
+        }).detach();
+    }
+    // The directory's list once it answered (empty when it failed); nothing until then.
+    std::optional<std::vector<Server>> answer(Clock::time_point until) {
+        std::unique_lock lock(state_->mutex);
+        if (!state_->answered.wait_until(lock, until, [this] { return state_->done; })) return {};
+        return state_->servers;
+    }
+};
+
+// Connects to Steam's CMs in turn: the directory's list once it answered, then the saved list (the
+// last CM that took a logon first), then the built-in one. One per helper, shared by the sign-in
+// calls and the logon, so the directory is asked once.
+class Connector {
+    std::filesystem::path file_ = savedListFile();
+    Directory directory_{file_};
+    std::vector<Server> fallback_;
+    std::optional<std::vector<Server>> listed_;
+    bool waited_{};
+
+  public:
+    Connector() {
+#ifdef _WIN32
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+            throw Failure("Could not reach Steam. Check your connection and try again.", 1015);
+#endif
+        const auto saved = readSavedList(file_);
+        if (saved.last) appendNew(fallback_, connectOrder(std::span(&*saved.last, 1)));
+        appendNew(fallback_, connectOrder(saved.servers));
+        std::vector<Server> builtIn;
+        for (const auto endpoint : builtInServers) builtIn.push_back({std::string(endpoint), true});
+        appendNew(fallback_, connectOrder(builtIn));
+    }
+    const std::filesystem::path &file() const { return file_; }
+    // Connects `link` to one CM after another until `use(link, server)` returns. A CM that cannot be
+    // reached, or on which `use` fails with 1015, gives way to the next; any other failure ends it.
+    template <class Use> void connect(std::optional<SteamLink> &link, Clock::time_point deadline, Use use) {
+        // The directory answers within about a second, from China too when it gets through (0.4 to
+        // 2.9 s on 2026-11-14). One that has not answered by now gets its turn once it does.
+        if (!listed_) listed_ = directory_.answer(waited_ ? Clock::now() : Clock::now() + std::chrono::seconds(6));
+        waited_ = true;
+        std::vector<Server> order;
+        bool merged = listed_.has_value();
+        if (listed_) appendNew(order, connectOrder(*listed_));
+        appendNew(order, fallback_);
+        std::optional<Failure> last;
+        for (std::size_t next = 0; next < order.size() && Clock::now() < deadline; ++next) {
+            if (!merged && (listed_ = directory_.answer(Clock::now()))) {
+                merged = true;
+                std::vector<Server> reordered(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(next));
+                appendNew(reordered, connectOrder(*listed_));
+                appendNew(reordered, std::span(order).subspan(next));
+                order = std::move(reordered);
+            }
+            const auto server = order[next];
+            link.emplace();
+            try {
+                if (server.webSocket) {
+                    auto socket = std::make_unique<WebSocket>();
+                    if (!socket->open(server.endpoint, std::chrono::seconds(10))) continue;
+                    link->webSocket = std::move(socket);
+                } else if (!connectEndpoint(*link, server.endpoint))
+                    continue;
+                use(*link, server);
+                return;
+            } catch (const Failure &failure) {
+                if (failure.code != 1015) throw;
+                last.emplace(failure);
+            }
+        }
+        link.reset();
+        if (last) throw *last;
+        throw Failure("Could not reach Steam. Check your connection and try again.", 1015);
+    }
+};
+
+// Steam's IAuthenticationService. Steam's own client calls it on a CM before signing on, which
+// works where its web API does not (api.steampowered.com got through from 7 of 20 China probes
+// on 2026-11-14, Hong Kong's CMs from all of them). The web API is the last resort.
+struct SignInCalls {
+    Connector &connector;
+    std::optional<SteamLink> link;
+    bool webOnly{};
+};
+std::vector<unsigned char> callOnCm(SteamLink &link, std::string_view method, std::span<const unsigned char> request) {
+    const auto job = link.nextJob++;
+    sendProto(link, 9804, request, job, "Authentication." + std::string(method) + "#1"); // NonAuthed call.
+    auto reply = waitSteam(link, 147, job, 20); // ServiceMethodResponse
+    if (reply.eresult != 1)
+        throw Failure("Steam sign-in failed (" + std::to_string(reply.eresult) + "). Try signing in again.", 1013);
+    return std::move(reply.body);
+}
+std::vector<unsigned char> callOnWeb(std::string_view method, std::span<const unsigned char> request) {
     const auto encoded = urlEncode(base64(request));
     const auto body = "input_protobuf_encoded=" + encoded;
+    // GetPasswordRSAPublicKey takes only GET: a POST gets 405 (checked 2026-11-14).
+    const bool post = method != "GetPasswordRSAPublicKey";
+    const auto resource = "/IAuthenticationService/" + std::string(method) + "/v1/" + (post ? "" : "?" + body);
 #ifdef _WIN32
-    const auto path = std::wstring(L"/IAuthenticationService/") +
-        std::wstring(method.begin(), method.end()) + L"/v1/";
+    const auto path = std::wstring(resource.begin(), resource.end());
 #else
-    const auto path = "/IAuthenticationService/" + std::string(method) + "/v1/";
+    const auto &path = resource;
 #endif
-    auto reply = https(path, body, true);
+    auto reply = https(path, post ? std::string_view(body) : std::string_view{}, post);
     if (reply.status != 200 || reply.result != 1)
         throw Failure("Steam sign-in failed (" + std::to_string(reply.result) + "). Try signing in again.", 1013);
     return std::move(reply.body);
+}
+std::vector<unsigned char> steamCall(SignInCalls &calls, std::string_view method, std::span<const unsigned char> request) {
+    // A CM drops a connection that is quiet for a minute, as while the player types a Steam Guard
+    // code: the call is then made again on a new one. When a new one fails too, this call and
+    // every later one go to the web API.
+    while (!calls.webOnly) {
+        const bool fresh = !calls.link;
+        try {
+            if (fresh)
+                calls.connector.connect(calls.link, Clock::now() + std::chrono::seconds(30), [](SteamLink &link, const Server &) {
+                    std::vector<unsigned char> hello;
+                    protoUint(hello, 1, 65580); // ClientHello: the protocol version, as in the logon.
+                    sendProto(link, 9805, hello, ~0ull);
+                });
+            return callOnCm(*calls.link, method, request);
+        } catch (const Failure &failure) {
+            if (failure.code != 1015) throw;
+            calls.link.reset();
+            calls.webOnly = fresh;
+        }
+    }
+    return callOnWeb(method, request);
 }
 
 struct PipeMessage {
@@ -1423,7 +1757,8 @@ struct Login {
     std::string name;
     Secret token;
 };
-Login signIn(Pipe &pipe, const PipeMessage &request) {
+Login signIn(Pipe &pipe, const PipeMessage &request, Connector &connector) {
+    SignInCalls calls{connector, {}};
     const auto details = deviceDetails();
     std::vector<unsigned char> begin;
     std::uint64_t clientId{};
@@ -1432,7 +1767,7 @@ Login signIn(Pipe &pipe, const PipeMessage &request) {
     int guard = 1;
     if (request.kind == 1) {
         protoBytes(begin, 3, details);
-        const auto response = protoFields(steamCall("BeginAuthSessionViaQR", begin));
+        const auto response = protoFields(steamCall(calls, "BeginAuthSessionViaQR", begin));
         const auto id = findField(response, 1);
         clientId = id ? id->number : 0;
         if (const auto challenge = findField(response, 3)) requestId = challenge->bytes;
@@ -1440,7 +1775,7 @@ Login signIn(Pipe &pipe, const PipeMessage &request) {
     } else {
         std::vector<unsigned char> keyRequest;
         protoString(keyRequest, 1, request.fields[0]);
-        const auto keyReply = protoFields(steamCall("GetPasswordRSAPublicKey", keyRequest));
+        const auto keyReply = protoFields(steamCall(calls, "GetPasswordRSAPublicKey", keyRequest));
         auto modulus = hexBytes(fieldText(findField(keyReply, 1)));
         auto exponent = hexBytes(fieldText(findField(keyReply, 2)));
         const auto stamp = findField(keyReply, 3);
@@ -1459,7 +1794,7 @@ Login signIn(Pipe &pipe, const PipeMessage &request) {
         protoUint(begin, 6, 1);
         protoUint(begin, 7, 1);
         protoBytes(begin, 9, details);
-        const auto response = protoFields(steamCall("BeginAuthSessionViaCredentials", begin));
+        const auto response = protoFields(steamCall(calls, "BeginAuthSessionViaCredentials", begin));
         const auto id = findField(response, 1);
         clientId = id ? id->number : 0;
         if (const auto value = findField(response, 2)) requestId = value->bytes;
@@ -1486,7 +1821,7 @@ Login signIn(Pipe &pipe, const PipeMessage &request) {
         protoFixed64(update, 2, steamId);
         protoString(update, 3, code.fields[0]);
         protoUint(update, 4, static_cast<std::uint64_t>(guard));
-        steamCall("UpdateAuthSessionWithSteamGuardCode", update);
+        steamCall(calls, "UpdateAuthSessionWithSteamGuardCode", update);
         wipe(code.fields[0].data(), code.fields[0].size());
     } else if (guard == 4)
         pipe.send(6, {"Approve sign-in in your Steam mobile app."});
@@ -1495,7 +1830,7 @@ Login signIn(Pipe &pipe, const PipeMessage &request) {
         std::vector<unsigned char> query;
         protoUint(query, 1, clientId);
         protoBytes(query, 2, requestId);
-        const auto response = protoFields(steamCall("PollAuthSessionStatus", query));
+        const auto response = protoFields(steamCall(calls, "PollAuthSessionStatus", query));
         if (const auto url = findField(response, 2); url && !url->bytes.empty()) showQr(pipe, fieldText(url));
         if (const auto id = findField(response, 1); id && id->number) clientId = id->number;
         auto token = fieldText(findField(response, 3));
@@ -1658,75 +1993,16 @@ std::string authTicket(SteamLink &link) {
     return hex;
 }
 
-// Signs on through the first CM in Steam's list that takes the logon. A CM that cannot
-// be reached, drops the connection, or answers TryAnotherCM fails with 1015 and the
-// next one is used, as Steam's own client does; any other failure ends the sign-in.
-void connectSteam(std::optional<SteamLink> &link, std::string_view name, std::string_view token) {
-#ifdef _WIN32
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
-        throw Failure("Could not reach Steam. Check your connection and try again.", 1015);
-#endif
-    auto reply = https(
-#ifdef _WIN32
-        L"/ISteamDirectory/GetCMListForConnect/v1/?format=json&cellid=0"
-#else
-        "/ISteamDirectory/GetCMListForConnect/v1/?format=json&cellid=0"
-#endif
-        ,
-        {}, false);
-    if (reply.status != 200) throw Failure("Could not reach Steam. Check your connection and try again.", 1015);
-    const auto json = nlohmann::json::parse(reply.body.begin(), reply.body.end(), nullptr, false);
-    const nlohmann::json *servers{};
-    if (json.is_object() && json.contains("response") && json.at("response").is_object() &&
-        json.at("response").contains("serverlist"))
-        servers = &json.at("response").at("serverlist");
-    if (!servers || !servers->is_array()) throw Failure("Steam returned an invalid response.", 1015);
-    // WebSocket CMs first, port 443 before the others. After two of them fail, the TCP
-    // CMs get their turn before the remaining WebSocket ones, so a network that blocks
-    // either kind still reaches Steam in time. Steam's order within each kind.
-    struct Server {
-        std::string endpoint;
-        bool webSocket{};
-    };
-    std::vector<Server> webSockets, tcp;
-    for (const auto &server : *servers) {
-        if (!server.is_object()) continue;
-        const auto type = server.value("type", "");
-        if (type == "websockets" && webSocketsAvailable())
-            webSockets.push_back({server.value("endpoint", ""), true});
-        else if (type == "netfilter")
-            tcp.push_back({server.value("endpoint", ""), false});
-    }
-    std::ranges::stable_partition(webSockets, [](const Server &server) { return server.endpoint.ends_with(":443"); });
-    const auto first = webSockets.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(2, webSockets.size()));
-    std::vector<Server> order(webSockets.begin(), first);
-    order.insert(order.end(), tcp.begin(), tcp.end());
-    order.insert(order.end(), first, webSockets.end());
+// Signs on through the first CM that takes the logon. A CM that cannot be reached, drops the
+// connection, or answers TryAnotherCM fails with 1015 and the next one is used, as Steam's own
+// client does; any other failure ends the sign-in.
+void connectSteam(Connector &connector, std::optional<SteamLink> &link, std::string_view name, std::string_view token) {
     // No new CM after this, so the helper answers inside the launch's 100 s Steam
     // deadline (SteamSession::readRequest).
-    const auto deadline = Clock::now() + std::chrono::seconds(70);
-    std::optional<Failure> last;
-    for (const auto &server : order) {
-        if (Clock::now() >= deadline) break;
-        link.emplace();
-        try {
-            if (server.webSocket) {
-                auto socket = std::make_unique<WebSocket>();
-                if (!socket->open(server.endpoint, std::chrono::seconds(10))) continue;
-                link->webSocket = std::move(socket);
-            } else if (!connectEndpoint(*link, server.endpoint))
-                continue;
-            logOn(*link, name, token);
-            return;
-        } catch (const Failure &failure) {
-            if (failure.code != 1015) throw;
-            last.emplace(failure);
-        }
-    }
-    link.reset();
-    if (last) throw *last;
-    throw Failure("Could not reach Steam. Check your connection and try again.", 1015);
+    connector.connect(link, Clock::now() + std::chrono::seconds(70), [&](SteamLink &connected, const Server &server) {
+        logOn(connected, name, token);
+        changeSavedList(connector.file(), [&](SavedList &saved) { saved.last = server; });
+    });
 }
 
 bool redirected(int argc) {
@@ -1756,6 +2032,7 @@ void runSession(Pipe &pipe) {
     if ((request.kind == 1 && !request.fields.empty()) || (request.kind == 2 && request.fields.size() != 2) ||
         (request.kind == 3 && request.fields.size() != 3) || request.kind < 1 || request.kind > 3)
         throw Failure("The Steam sign-in request is not ready.", 1010);
+    Connector connector;
     Login login;
     std::string expected;
     if (request.kind == 3) {
@@ -1773,12 +2050,12 @@ void runSession(Pipe &pipe) {
             (request.fields[0].size() < 1 || request.fields[0].size() > 64 || request.fields[1].size() < 1 ||
                 request.fields[1].size() > 1024))
             throw Failure("The Steam sign-in request is not ready.", 1010);
-        login = signIn(pipe, request);
+        login = signIn(pipe, request, connector);
         if (request.kind == 2) wipe(request.fields[1].data(), request.fields[1].size());
     }
     std::optional<SteamLink> link;
     const std::string token(login.token.bytes.begin(), login.token.bytes.end());
-    connectSteam(link, login.name, token);
+    connectSteam(connector, link, login.name, token);
     const auto identity = std::to_string(link->steamId);
     if (!expected.empty() && identity != expected)
         throw Failure("Steam signed in to a different account. Reconnect this saved account.", 1014);
@@ -1803,6 +2080,10 @@ int steamHelper(int argc) {
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     if (!redirected(argc)) return 2;
+#ifndef _WIN32
+    // Before any thread: the directory request runs beside the WebSocket connects.
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+#endif
     Pipe pipe;
     try {
         runSession(pipe);

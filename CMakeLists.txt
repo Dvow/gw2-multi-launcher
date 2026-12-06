@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.30)
-project(GW2MultiLauncher VERSION 1.2.9 LANGUAGES CXX)
+project(GW2MultiLauncher VERSION 1.2.14 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,7 +38,8 @@ if(GW2_BUILD_TESTS)
   add_executable(recovery-tests tests/launch_recovery.cpp)
   add_executable(proxy-settings-tests tests/proxy_settings.cpp)
   add_executable(patch-flags-tests tests/patch_flags.cpp)
-  set_property(TARGET setup-tests recovery-tests proxy-settings-tests patch-flags-tests
+  add_executable(launch-log-tests tests/launch_log.cpp)
+  set_property(TARGET setup-tests recovery-tests proxy-settings-tests patch-flags-tests launch-log-tests
     PROPERTY CXX_SCAN_FOR_MODULES OFF)
   target_link_libraries(patch-flags-tests PRIVATE nlohmann_json::nlohmann_json)
   if(WIN32)
@@ -46,6 +47,7 @@ if(GW2_BUILD_TESTS)
     target_compile_options(setup-tests PRIVATE /W4 /WX /utf-8)
     target_compile_options(recovery-tests PRIVATE /W4 /WX)
     target_compile_options(patch-flags-tests PRIVATE /W4 /WX)
+    target_compile_options(launch-log-tests PRIVATE /W4 /WX)
     target_compile_options(proxy-settings-tests PRIVATE /W4 /WX /utf-8)
     add_executable(proxy-capture-probe tests/proxy_capture.cpp)
     set_property(TARGET proxy-capture-probe PROPERTY CXX_SCAN_FOR_MODULES OFF)
@@ -61,6 +63,7 @@ if(GW2_BUILD_TESTS)
   add_test(NAME launch-recovery COMMAND recovery-tests)
   add_test(NAME proxy-settings COMMAND proxy-settings-tests)
   add_test(NAME patch-flags COMMAND patch-flags-tests)
+  add_test(NAME launch-log COMMAND launch-log-tests)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(NAME proxy-relay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/proxy_relay.py")
@@ -546,15 +549,21 @@ if(GW2_BUILD_TESTS AND WIN32)
   # Exercise the real catalog, Windows encryption and launch serialization in an
   # isolated temporary folder, without a game or any distribution credentials.
   add_executable(proxy-storage-tests tests/proxy_storage.cpp)
-  target_sources(proxy-storage-tests PRIVATE FILE_SET CXX_MODULES FILES
-    src/data_folder.cppm src/platform.cppm src/accounts.cppm src/session.cppm
-    src/update_common.cppm src/update.cppm)
-  target_compile_definitions(proxy-storage-tests PRIVATE GW2_APP_VERSION="${PROJECT_VERSION}"
-    GW2_PROGRAM_FILE="ProxyStorageTest" UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_compile_options(proxy-storage-tests PRIVATE /W4 /WX /utf-8)
-  target_link_libraries(proxy-storage-tests PRIVATE game SDL3::SDL3-static nlohmann_json::nlohmann_json
-    crypt32 bcrypt winhttp shell32 ole32 user32 advapi32)
+  add_executable(account-profile-tests tests/account_profile.cpp)
+  foreach(target IN ITEMS proxy-storage-tests account-profile-tests)
+    target_sources(${target} PRIVATE FILE_SET CXX_MODULES FILES
+      src/data_folder.cppm src/platform.cppm src/accounts.cppm src/session.cppm
+      src/update_common.cppm src/update.cppm)
+    target_compile_definitions(${target} PRIVATE GW2_APP_VERSION="${PROJECT_VERSION}"
+      UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(${target} PRIVATE /W4 /WX /utf-8)
+    target_link_libraries(${target} PRIVATE game SDL3::SDL3-static nlohmann_json::nlohmann_json
+      crypt32 bcrypt winhttp shell32 ole32 user32 advapi32)
+  endforeach()
+  target_compile_definitions(proxy-storage-tests PRIVATE GW2_PROGRAM_FILE="ProxyStorageTest")
+  target_compile_definitions(account-profile-tests PRIVATE GW2_PROGRAM_FILE="AccountProfileTest")
   add_test(NAME proxy-storage COMMAND proxy-storage-tests)
+  add_test(NAME account-profile COMMAND account-profile-tests)
   # Resolves real game executables from GW2_TEST_GAME_EXES (a folder or one exe); skipped without.
   add_executable(game-layout-tests tests/game_layout.cpp)
   target_compile_options(game-layout-tests PRIVATE /W4 /WX /utf-8)

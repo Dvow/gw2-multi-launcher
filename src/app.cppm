@@ -24,6 +24,8 @@ module;
 #include <utility>
 #include <vector>
 
+#include "launch_log.hpp"
+
 #ifndef GW2_HELPER_MAGIC
 #define GW2_HELPER_MAGIC 0x374C4D47
 #endif
@@ -36,6 +38,9 @@ import app_extension;
 import session;
 import epic;
 import update;
+#ifdef GW2_HAS_HWID_HOOK
+import kx.hwid_profile;
+#endif
 
 export namespace gw2 {
 enum class Action {
@@ -186,7 +191,100 @@ class App {
     Secret connectedSession_;
     std::future<AppUpdate> updateTask_;
     std::chrono::steady_clock::time_point updateDue_{std::chrono::steady_clock::time_point::max()};
-    std::jthread worker_;
+    // launcher.log in the data folder (launch_log.hpp); empty until the data folder is known.
+    std::optional<launch_log::Log> log_;
+    struct Logged {
+        unsigned state{}, pid{};
+        std::string status;
+        bool active{};
+    };
+    std::map<std::string, Logged, std::less<>> logged_; // Each session's view as last logged.
+    std::string loggedError_, loggedUpdateError_;
+    std::jthread worker_; // Last: its loop uses every member above.
+
+    void logLine(std::string_view text) {
+        if (log_) log_->write(text);
+    }
+    std::string logName(std::string_view id) const {
+        if (id.empty()) return launch_log::updater();
+        if (id == normalSession) return launch_log::normalLaunch(viaWeGame(id));
+        static_assert(static_cast<int>(Provider::wegame) == 4, "launch_log::account names providers in this order");
+        const auto &accounts = store_->catalog().accounts;
+        const auto found = std::ranges::find(accounts, id, &Account::id);
+        return launch_log::account(id, found == accounts.end() ? -1 : static_cast<int>(found->provider));
+    }
+    std::string logInstallation(const std::string &game) const {
+        std::uint32_t build{};
+        try {
+            build = Image(path(game)).build();
+        } catch (const std::exception &) {
+        }
+        return launch_log::installation(!game.empty() && game == store_->catalog().chinaGamePath, wegame(game), build);
+    }
+    // Opens launcher.log and records this launcher and the installations it starts.
+    void startLog() {
+        try {
+            log_.emplace(dataRoot() / launch_log::fileName);
+        } catch (const std::exception &) {
+            return;
+        }
+        const auto now = std::chrono::system_clock::now();
+#ifdef _WIN32
+        logLine("Launcher " GW2_APP_VERSION " started on Windows, clock " + launch_log::utcOffset(now));
+#else
+        logLine("Launcher " GW2_APP_VERSION " started on Linux, clock " + launch_log::utcOffset(now));
+#endif
+        const auto &catalog = store_->catalog();
+        if (!catalog.gamePath.empty()) logLine("Installation: " + logInstallation(catalog.gamePath));
+        if (!catalog.chinaGamePath.empty()) logLine("Installation: " + logInstallation(catalog.chinaGamePath));
+        if (!catalog.updatePending.empty()) logLine("Unfinished GW2 update recorded for: " + logInstallation(catalog.updatePending));
+    }
+    void logStart(const Session &session, const Account &account, const std::string &game, bool ownMumble) {
+        if (!log_) return;
+        const auto others = static_cast<std::size_t>(std::ranges::count_if(sessions_, [&](const Session &other) {
+            return &other != &session && other.view.active && !other.view.id.empty();
+        }));
+        std::vector<std::string> flags;
+        if (session.view.id.empty())
+            flags = launch_log::updaterFlags();
+        else if (!session.view.wegame) {
+            try {
+                const auto &catalog = store_->catalog();
+                for (auto &word : arguments(account, catalog, ownMumble, !game.empty() && game == catalog.chinaGamePath))
+                    if (word.starts_with('-')) flags.push_back(std::move(word));
+            } catch (const std::exception &) {
+            }
+        }
+        logLine(launch_log::start(logName(session.view.id), logInstallation(game), others, account.proxy.enabled,
+            session.view.wegame, flags));
+    }
+    // What changed since the last publish: each session's status, and the errors the window shows.
+    // One place, because every failure and status reaches the window through publish().
+    void logChanges() {
+        if (!log_) return;
+        for (const auto &s : sessions_) {
+            auto &last = logged_[s.view.id];
+            const bool same = last.state == s.view.state && last.pid == s.view.pid && last.active == s.view.active;
+            // A progress count ("Downloading 45%") changes many times a second: log its first step only.
+            const auto shape = [](std::string text) {
+                std::erase_if(text, [](char c) { return c >= '0' && c <= '9'; });
+                return text;
+            };
+            if (same && (last.status == s.view.status ||
+                    (s.view.status.find('%') != std::string::npos && shape(last.status) == shape(s.view.status))))
+                continue;
+            last = {s.view.state, s.view.pid, s.view.status, s.view.active};
+            logLine(launch_log::status(logName(s.view.id), s.view.status, s.view.state, s.view.pid, s.view.active));
+        }
+        if (state_.error.message != loggedError_) {
+            loggedError_ = state_.error.message;
+            if (!loggedError_.empty()) logLine("Shown error: " + loggedError_);
+        }
+        if (state_.update.error != loggedUpdateError_) {
+            loggedUpdateError_ = state_.update.error;
+            if (!loggedUpdateError_.empty()) logLine("Launcher update error: " + loggedUpdateError_);
+        }
+    }
 
     // Release builds have no RTTI, so the type test rethrows the exception
     // being handled (callers are catch handlers) instead of using dynamic_cast.
@@ -203,6 +301,7 @@ class App {
         state_.error = {error.what(), gamePath};
     }
     void publish() {
+        logChanges();
         state_.auth.connected = !connectedSession_.bytes.empty();
         state_.sessions.clear();
         for (const auto &s : sessions_)
@@ -211,7 +310,11 @@ class App {
         state_.queuedLaunches.assign(launches_.begin(), launches_.end());
         state_.busy = !launches_.empty() || blocked() || state_.update.stage == UpdateStage::installing ||
             state_.update.stage == UpdateStage::installed;
-        if (store_) state_.catalog = store_->catalog();
+        if (store_) {
+            state_.catalog = store_->catalog();
+            for (auto &account : state_.catalog.accounts)
+                account.localProfile.reset(); // The UI needs the account ID, not its local profile.
+        }
         {
             std::lock_guard lock(mutex_);
             published_ = std::make_shared<Snapshot>(state_);
@@ -309,6 +412,20 @@ class App {
             return "Close every GW2 client before updating, and check that Gw2.dat is writable.";
         case 1006:
             return "The official GW2 updater did not finish. Launch again to resume it.";
+        // The Chinese client's folder of game files (native Host FolderArchive): this launcher's
+        // games share it; WeGame's game and one started elsewhere keep it to themselves.
+        case 1050:
+            return "Another GW2 is using this game folder and keeps it to itself: a WeGame account's game, or one "
+                   "started outside this launcher. Close it, then launch again.";
+        case 1051:
+            return "A WeGame account's game needs its game folder to itself, and another GW2 is using it. Close "
+                   "the other games from this folder, then launch again.";
+        case 1052:
+            return "GW2 could not be set up to share its game files with your other games. Close this client, "
+                   "then launch again.";
+        case 1053:
+            return "GW2 could not be started (error 1053). Check your antivirus or reinstall the launcher, then "
+                   "launch again.";
         case 1041:
         case 1042:
         case 1043: {
@@ -464,6 +581,24 @@ class App {
         const bool ownMumble = std::ranges::any_of(sessions_, [&](const Session &other) {
             return &other != &session && other.view.active && !other.view.id.empty();
         });
+        // Saved accounts with a local profile receive a stable synthetic identity through the
+        // native Host. The seed never leaves this process; only the validated, seed-free v2
+        // profile travels in the launcher->Host environment. Normal, updater and WeGame launches
+        // keep their existing path.
+        std::string hwidProfile;
+#ifdef GW2_HAS_HWID_HOOK
+        if (!update && !account.id.empty() && account.provider != Provider::wegame && account.localProfile) {
+            try {
+                hwidProfile = kx::hwid_profile::serialize(
+                    kx::hwid_profile::derive(account.id, account.localProfile->seed));
+            } catch (const std::exception &) {
+                logLine(launch_log::launchCheck(logName(session.view.id),
+                    launch_log::packLaunchCheck(launch_log::LaunchCheckKind::prepareFailed, 7, 0)));
+                throw std::runtime_error(failure(launch_log::launchCheckFailureCode));
+            }
+        }
+#endif
+        logStart(session, account, game, ownMumble);
         auto &bytes = session.outgoing.bytes;
         // Both login and proxy credentials stay in this wiping allocation: do
         // not grow the vector after appending either plaintext record.
@@ -475,9 +610,12 @@ class App {
 #else
             constexpr auto executable = GW2_PROGRAM_FILE;
 #endif
+            std::vector<std::pair<std::string, std::string>> env;
+#ifdef GW2_HWID_PROFILE_ENV
+            if (!hwidProfile.empty()) env.emplace_back(GW2_HWID_PROFILE_ENV, hwidProfile);
+#endif
             session.process = std::make_unique<Process>(
-                std::vector<std::string>{utf8(installed(executable)), "--steam-session"},
-                std::vector<std::pair<std::string, std::string>>{});
+                std::vector<std::string>{utf8(installed(executable)), "--steam-session"}, env);
         } else {
             if (update) {
                 appendNumber(bytes, magic);
@@ -502,7 +640,8 @@ class App {
                 bytes.insert(bytes.end(), secret.bytes.begin(), secret.bytes.end());
             }
             cancelled(stop);
-            session.process = gameRunner(catalog, game, dllDirectories(dlls), account.proxy.enabled);
+            session.process = gameRunner(
+                catalog, game, dllDirectories(dlls), account.proxy.enabled, hwidProfile);
         }
         session.deadline = SDL_GetTicks() + 90000;
     }
@@ -618,6 +757,8 @@ class App {
         if (added.empty() && launches_.empty() && !blocked())
             throw std::runtime_error("The requested accounts are already running.");
         if (added.empty()) return;
+        for (const auto &id : added)
+            logLine("Launch asked: " + logName(id) + (underway ? " (queued behind the current launch)" : ""));
         if (!underway) {
             updateFirst_ = false;
             prepare(stop);
@@ -982,12 +1123,19 @@ class App {
         const auto state = number(session.record, 4), detail = number(session.record, 8);
         // 7, 8 and 17 belong to the updater, which sends nothing else but its exit and failure.
         const bool updaterState = state == 7 || state == 8 || state == 17;
-        if (state < 1 || state > 17 || (session.view.id.empty() ? !updaterState && state != 5 && state != 6
+        if (state < 1 || state > 18 || (session.view.id.empty() ? !updaterState && state != 5 && state != 6
                                         : updaterState))
             throw std::runtime_error("Unexpected game helper status.");
+        // The window turns these codes into sentences; the log keeps the number.
+        if (state == 6) logLine(logName(session.view.id) + ": game helper failure code " + std::to_string(detail));
+        if (state == 17) logLine(logName(session.view.id) + ": GW2's updater exit code " + std::to_string(detail));
         // GW2's updater ended with a failure code; the failure itself (1006) follows.
         if (state == 17) {
             session.updaterExit = detail;
+            return;
+        }
+        if (state == 18) {
+            logLine(launch_log::launchCheck(logName(session.view.id), detail));
             return;
         }
         if ((state == 12 || state == 13) && detail != 1 && detail != 2 && detail != 4 && detail != 5 && detail != 6)
@@ -1321,6 +1469,7 @@ class App {
     void run(std::stop_token stop) {
         try {
             store_ = std::make_unique<Store>();
+            startLog();
             recallLaunches();
             // Also the closes that helpers recorded while the launcher was closed.
             for (const auto &account : store_->catalog().accounts)
@@ -1391,6 +1540,7 @@ class App {
             if (session.preparation) session.preparation->stop.request_stop();
         sessions_.clear();
         if (appExtension().stop) appExtension().stop();
+        logLine("Launcher closed");
         store_.reset();
     }
 
@@ -1460,13 +1610,20 @@ void App::prepare(std::stop_token stop) {
     for (const auto &needed : games) {
         // WeGame updates its install before its bridge starts the game: WeGame launches alone
         // run no updater here, which would also move the install past WeGame's own build.
-        if (needed.wegameOnly) continue;
+        if (needed.wegameOnly) {
+            logLine("Build check skipped: WeGame updates its own installation");
+            continue;
+        }
         const auto &game = needed.game;
         const Image image(path(game));
         const auto wanted = remoteBuild(latestBuild(image.patchHost(), stop));
         if (wanted < 10000 || wanted > 10000000) throw std::runtime_error("Invalid GW2 build number.");
-        const bool newerBuild = image.build() < wanted;
-        if (!newerBuild && store_->catalog().updatePending != game) continue;
+        const auto build = image.build();
+        const bool newerBuild = build < wanted;
+        const bool pending = store_->catalog().updatePending == game;
+        const auto installation = launch_log::installation(game == catalog.chinaGamePath, wegame(game), build);
+        logLine("Build check: " + installation + ", newest " + std::to_string(wanted) + (pending ? ", unfinished GW2 update recorded" : ""));
+        if (!newerBuild && !pending) continue;
         if (std::ranges::any_of(sessions_, [&](const Session &s) { return s.view.active && gameOf(s.view.id) == game; }))
             throw std::runtime_error(newerBuild
                     ? "A GW2 update is available. Close this installation's game clients, then launch again."

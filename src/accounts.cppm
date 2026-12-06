@@ -1,5 +1,6 @@
 module;
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -44,6 +45,13 @@ struct Program {
     unsigned delay{}; // Seconds to wait after the previous program, or after the launch for the first.
     bool operator==(const Program &) const = default;
 };
+using ProfileSeed = std::array<unsigned char, 32>;
+struct LocalProfile {
+    static constexpr int currentVersion = 1;
+    int version{currentVersion};
+    ProfileSeed seed{};
+    bool operator==(const LocalProfile &) const = default;
+};
 struct Account {
     std::string id, label, protectedCredentials, arguments;
     Provider provider{};
@@ -51,7 +59,11 @@ struct Account {
     std::vector<std::string> dlls{};
     std::vector<Program> programs{}; // Started with this account, after the global ones.
     ProxySettings proxy{};
+    // Present only on saved accounts in Store, not on the normal launch or UI snapshot.
+    std::optional<LocalProfile> localProfile{};
 };
+// Launcher-internal digest, independent of settings, provider and credentials.
+std::string localProfileDigest(const Account &account);
 struct WindowState {
     int width{360}, height{480}, x{}, y{};
     bool positioned{};
@@ -387,6 +399,16 @@ class Store {
     std::filesystem::path root_{catalogRoot()};
     FileLock lock_{root_ / "writer.lock"};
     Catalog catalog_;
+    // Only called while the store owns the writer lock. Include earlier allocations
+    // from this same transaction when migrating multiple accounts.
+    static LocalProfile allocateProfile(std::set<ProfileSeed> &used) {
+        LocalProfile result;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            random(result.seed);
+            if (used.insert(result.seed).second) return result;
+        }
+        throw std::runtime_error("Cannot allocate a unique local account profile.");
+    }
     static void validate(const Catalog &c) {
         if (c.accounts.size() > 100 || c.gamePath.size() > 32760 || c.chinaGamePath.size() > 32760 ||
             c.updatePending.size() > 32760 || c.prefix.size() > 32760 ||
@@ -399,8 +421,13 @@ class Store {
             (!c.mitmdump.empty() && !path(c.mitmdump).is_absolute()))
             throw std::runtime_error("Choose mitmdump using its full executable path.");
         std::set<std::string> ids;
+        std::set<ProfileSeed> seeds;
         std::set<std::pair<Provider, std::string>> identities;
         for (const auto &a : c.accounts) {
+            if (!a.localProfile || a.localProfile->version != LocalProfile::currentVersion)
+                throw std::runtime_error("The saved local account profile is invalid.");
+            if (!seeds.insert(a.localProfile->seed).second)
+                throw std::runtime_error("The account catalog contains duplicate local account profiles.");
             const auto id = lower(a.id);
             if (id.size() != 36 || id == "00000000-0000-0000-0000-000000000000" || id[8] != '-' ||
                 id[13] != '-' || id[18] != '-' || id[23] != '-' || !ids.insert(id).second)
@@ -458,7 +485,7 @@ class Store {
             throw std::runtime_error("The platform session is invalid. Sign in again.");
         return session;
     }
-    void save(Catalog next);
+    void save(Catalog next, bool legacyGamePath = false);
     // Linux creates its keyring entry with the first encrypted record; WeGame accounts have none.
     bool firstSecret() const {
         return std::ranges::all_of(catalog_.accounts, [](const Account &a) { return a.provider == Provider::wegame; });
@@ -527,7 +554,16 @@ class Store {
         if (id.empty() && catalog_.accounts.size() >= 100)
             throw std::runtime_error("The account limit is 100.");
         Account updated{id.empty() ? identifier() : id, std::move(label), {}, std::move(args), provider};
-        if (!id.empty()) updated.proxy = account(id).proxy;
+        if (id.empty()) {
+            std::set<ProfileSeed> used;
+            for (const auto &saved : catalog_.accounts)
+                used.insert(saved.localProfile->seed);
+            updated.localProfile = allocateProfile(used);
+        } else {
+            const auto &saved = account(id);
+            updated.proxy = saved.proxy;
+            updated.localProfile = saved.localProfile;
+        }
         if (proxy) updated.proxy = std::move(*proxy);
         updated.dlls = std::move(dlls);
         validateDlls(updated.dlls);
@@ -617,6 +653,64 @@ std::uint32_t remoteBuild(std::string_view response);
 } // namespace gw2
 
 namespace gw2 {
+namespace {
+constexpr int catalogVersion = 5;
+constexpr std::string_view profileHex = "0123456789abcdef";
+
+nlohmann::json profileJson(const LocalProfile &profile) {
+    std::string seed;
+    seed.reserve(profile.seed.size() * 2);
+    for (const auto byte : profile.seed) {
+        seed += profileHex[byte >> 4];
+        seed += profileHex[byte & 15];
+    }
+    return {{"Version", profile.version}, {"Seed", std::move(seed)}};
+}
+
+LocalProfile readLocalProfile(const nlohmann::json &account) {
+    const auto profile = account.find("LocalProfile");
+    if (profile == account.end() || !profile->is_object())
+        throw std::runtime_error("The saved local account profile is invalid.");
+    const auto version = profile->find("Version");
+    if (version == profile->end() || !version->is_number_integer())
+        throw std::runtime_error("The saved local account profile is invalid.");
+    if (*version != LocalProfile::currentVersion)
+        throw std::runtime_error("This local account profile version is unsupported.");
+
+    LocalProfile result;
+    const auto seed = profile->find("Seed");
+    if (seed == profile->end() || !seed->is_string())
+        throw std::runtime_error("The saved local account profile is invalid.");
+    const auto &hex = seed->get_ref<const std::string &>();
+    if (hex.size() != result.seed.size() * 2)
+        throw std::runtime_error("The saved local account profile is invalid.");
+    for (std::size_t i = 0; i < result.seed.size(); ++i) {
+        const auto high = profileHex.find(hex[i * 2]), low = profileHex.find(hex[i * 2 + 1]);
+        if (high == profileHex.npos || low == profileHex.npos)
+            throw std::runtime_error("The saved local account profile is invalid.");
+        result.seed[i] = static_cast<unsigned char>((high << 4) | low);
+    }
+    return result;
+}
+} // namespace
+
+std::string localProfileDigest(const Account &account) {
+    if (!account.localProfile || account.localProfile->version != 1)
+        throw std::runtime_error("This local account profile version is unsupported.");
+    // v1 hashes the label, NUL, the canonical UUID, NUL, and the raw 32-byte seed.
+    constexpr std::string_view label = "kx-launcher/local-profile/v1";
+    std::vector<unsigned char> input(label.begin(), label.end());
+    input.push_back(0);
+    input.insert(input.end(), account.id.begin(), account.id.end());
+    input.push_back(0);
+    input.insert(input.end(), account.localProfile->seed.begin(), account.localProfile->seed.end());
+    try {
+        return sha256(input);
+    } catch (const std::runtime_error &) {
+        throw std::runtime_error("Could not derive the local account profile.");
+    }
+}
+
 // Older catalogs omit Proxy and remain direct by default.
 nlohmann::json proxyJson(const ProxySettings &p) {
     return {{"Enabled", p.enabled}, {"Protocol", p.protocol}, {"Host", p.host}, {"Port", p.port},
@@ -645,25 +739,24 @@ void from_json(const nlohmann::json &json, Program &program) {
     else
         program = {json.at("Path").get<std::string>(), json.value("Delay", 0u)};
 }
-void Store::save(Catalog next) {
+void Store::save(Catalog next, bool legacyGamePath) {
     validate(next);
     nlohmann::json accounts = nlohmann::json::array();
     for (const auto &a : next.accounts)
         accounts.push_back({{"Id", a.id}, {"Label", a.label},
             {"ProtectedCredentials", a.protectedCredentials}, {"Arguments", a.arguments},
             {"Provider", static_cast<int>(a.provider)}, {"Identity", a.identity}, {"Username", a.username},
-            {"Dlls", a.dlls}, {"Programs", a.programs}, {"Proxy", proxyJson(a.proxy)}});
-    // An older launcher must refuse a proxy-enabled catalog instead of ignoring
-    // the new field and silently launching the accounts directly.
-    const auto version = std::ranges::any_of(next.accounts, [](const Account &a) { return a.proxy.enabled; }) ? 4 : 3;
+            {"Dlls", a.dlls}, {"Programs", a.programs}, {"Proxy", proxyJson(a.proxy)},
+            {"LocalProfile", profileJson(*a.localProfile)}});
     // UpdatePending stays a flag for older launchers; UpdatePendingPath names the installation.
-    nlohmann::json json{{"Version", version}, {"GamePath", next.gamePath}, {"ChinaGamePath", next.chinaGamePath},
+    nlohmann::json json{{"Version", catalogVersion}, {"GamePath", next.gamePath}, {"ChinaGamePath", next.chinaGamePath},
         {"Accounts", accounts}, {"HideLogin", next.hideLogin}, {"ShowPid", next.showPid},
         {"AlwaysOnTop", next.alwaysOnTop}, {"HideGameRow", next.hideGameRow},
         {"MinimizeOnLaunch", next.minimizeOnLaunch}, {"Arguments", next.arguments}, {"Mitmdump", next.mitmdump},
         {"Runner", next.runner}, {"Prefix", next.prefix}, {"Proton", next.proton},
         {"UpdatePending", !next.updatePending.empty()}, {"UpdatePendingPath", next.updatePending},
         {"Dlls", next.dlls}, {"Programs", next.programs}};
+    if (legacyGamePath) json.erase("ChinaGamePath");
     if (!appUpdatesAlwaysOn()) {
         json["AutoUpdate"] = next.autoUpdate;
         json["AutoUpdateAsked"] = next.autoUpdateAsked;
@@ -687,61 +780,81 @@ Store::Store() {
     if (std::filesystem::file_size(file) > 4 * 1024 * 1024)
         throw std::runtime_error("The account catalog is too large.");
     try {
-        std::ifstream stream(file);
-        const auto json = nlohmann::json::parse(stream);
-        const auto version = json.at("Version").get<int>();
-        if (version != 3 && version != 4)
+        const auto json = [&] {
+            std::ifstream stream(file);
+            return nlohmann::json::parse(stream);
+        }(); // Close the reader before attempting a replacement on Windows.
+        const auto &version = json.at("Version");
+        if (!version.is_number_integer() || (version != 3 && version != 4 && version != catalogVersion))
             throw std::runtime_error("This account catalog version is unsupported.");
-        catalog_.gamePath = json.at("GamePath").get<std::string>();
-        catalog_.chinaGamePath = json.value("ChinaGamePath", "");
-        catalog_.arguments = json.value("Arguments", "");
-        catalog_.mitmdump = json.value("Mitmdump", "");
-        catalog_.dlls = json.value("Dlls", std::vector<std::string>{});
-        catalog_.programs = json.value("Programs", std::vector<Program>{});
-        catalog_.hideLogin = json.value("HideLogin", true);
-        catalog_.showPid = json.value("ShowPid", false);
-        catalog_.alwaysOnTop = json.value("AlwaysOnTop", false);
-        catalog_.hideGameRow = json.value("HideGameRow", false);
-        catalog_.minimizeOnLaunch = json.value("MinimizeOnLaunch", false);
-        catalog_.runner = json.value("Runner", "wine");
-        catalog_.updatePending = json.value("UpdatePendingPath", "");
-        if (catalog_.updatePending.empty() && json.value("UpdatePending", false))
-            catalog_.updatePending = catalog_.gamePath; // Written before there were two installations.
+        const bool upgradeProfiles = version != catalogVersion;
+        Catalog next;
+        next.autoUpdate = next.autoUpdateAsked = appUpdatesAlwaysOn();
+        next.gamePath = json.at("GamePath").get<std::string>();
+        next.chinaGamePath = json.value("ChinaGamePath", "");
+        next.arguments = json.value("Arguments", "");
+        next.mitmdump = json.value("Mitmdump", "");
+        next.dlls = json.value("Dlls", std::vector<std::string>{});
+        next.programs = json.value("Programs", std::vector<Program>{});
+        next.hideLogin = json.value("HideLogin", true);
+        next.showPid = json.value("ShowPid", false);
+        next.alwaysOnTop = json.value("AlwaysOnTop", false);
+        next.hideGameRow = json.value("HideGameRow", false);
+        next.minimizeOnLaunch = json.value("MinimizeOnLaunch", false);
+        next.runner = json.value("Runner", "wine");
+        next.updatePending = json.value("UpdatePendingPath", "");
+        if (next.updatePending.empty() && json.value("UpdatePending", false))
+            next.updatePending = next.gamePath; // Written before there were two installations.
         if (!appUpdatesAlwaysOn()) {
-            catalog_.autoUpdate = json.value("AutoUpdate", false);
-            catalog_.autoUpdateAsked = json.contains("AutoUpdateAsked")
+            next.autoUpdate = json.value("AutoUpdate", false);
+            next.autoUpdateAsked = json.contains("AutoUpdateAsked")
                 ? json.at("AutoUpdateAsked").get<bool>()
                 : json.contains("AutoUpdate");
         }
-        catalog_.prefix = json.value("Prefix", "");
-        catalog_.proton = json.value("Proton", "");
+        next.prefix = json.value("Prefix", "");
+        next.proton = json.value("Proton", "");
         if (auto w = json.find("Window"); w != json.end() && w->is_object()) {
-            catalog_.window = {std::clamp(w->value("Width", 360), 240, 8192),
+            next.window = {std::clamp(w->value("Width", 360), 240, 8192),
                 std::clamp(w->value("Height", 480), 160, 8192), std::clamp(w->value("X", 0), -100000, 100000),
                 std::clamp(w->value("Y", 0), -100000, 100000), w->value("Positioned", false),
                 std::clamp(w->value("Scale", 0.0f), 0.0f, 8.0f)};
         }
-        for (const auto &a : json.at("Accounts"))
-            catalog_.accounts.push_back({lower(a.at("Id").get<std::string>()),
+        const auto &records = json.at("Accounts");
+        if (!records.is_array() || records.size() > 100)
+            throw std::runtime_error("The account catalog is invalid.");
+        std::set<ProfileSeed> used;
+        for (const auto &a : records) {
+            next.accounts.push_back({lower(a.at("Id").get<std::string>()),
                 a.at("Label").get<std::string>(), a.at("ProtectedCredentials").get<std::string>(),
                 a.value("Arguments", ""), static_cast<Provider>(a.value("Provider", 0)),
                 a.value("Identity", ""), a.value("Username", ""),
-                a.value("Dlls", std::vector<std::string>{}), a.value("Programs", std::vector<Program>{}), readProxy(a)});
-        validate(catalog_);
-        // Before the Chinese client had its own field, GamePath held whichever client the player
-        // had, and accounts for the Chinese one were Anet accounts holding KongZhong logins.
-        // Moved once; an executable that cannot be read now is checked again next start.
-        if (!json.contains("ChinaGamePath") && !catalog_.gamePath.empty()) {
+                a.value("Dlls", std::vector<std::string>{}), a.value("Programs", std::vector<Program>{}),
+                readProxy(a), upgradeProfiles ? allocateProfile(used) : readLocalProfile(a)});
+        }
+        validate(next);
+
+        // Older catalogs kept either client in GamePath. Preserve the legacy shape if
+        // the executable is unavailable, so the detection can retry on the next open.
+        bool legacyGamePath = !json.contains("ChinaGamePath") && !next.gamePath.empty();
+        bool migratedGamePath = false;
+        if (legacyGamePath) {
             try {
-                if (Image(path(catalog_.gamePath)).patchHost().china) {
-                    catalog_.chinaGamePath = std::exchange(catalog_.gamePath, {});
-                    for (auto &account : catalog_.accounts)
+                if (Image(path(next.gamePath)).patchHost().china) {
+                    next.chinaGamePath = std::exchange(next.gamePath, {});
+                    for (auto &account : next.accounts)
                         if (account.provider == Provider::arenaNet) account.provider = Provider::kongZhong;
                 }
-                save(catalog_);
+                legacyGamePath = false;
+                migratedGamePath = true;
             } catch (const std::exception &) {
             }
         }
+        // Commit both migrations together. In particular, a failed profile write
+        // must fail opening the store rather than publishing ephemeral profiles.
+        if (upgradeProfiles || migratedGamePath)
+            save(std::move(next), legacyGamePath);
+        else
+            catalog_ = std::move(next);
     } catch (const nlohmann::json::exception &) {
         throw std::runtime_error("The account catalog is corrupt. Restore accounts.json from your backup.");
     }

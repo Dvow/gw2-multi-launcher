@@ -41,8 +41,9 @@ DEV_MACRO = "KX_DEV_TOOLS"
 # Conditions whose code only dev launcher builds compile (Git updates require KX_DEV_TOOLS).
 DEV_CONDITIONS = {"defined(KX_DEV_TOOLS)", "defined(KX_LAUNCHER_UPDATE_GIT)", "KX_DEV_TOOLS"}
 SKIP_DIRS = {"tests", "scripts", "redist", "theme", "docs", "text", "icons", "__pycache__"}
-# The dev launcher's R2 file browser (KX_DEV_TOOLS): no player build has it.
-SKIP_FILES = {"R2Client.cppm", "Files.cppm"}
+# The dev launcher's R2 file browser (KX_DEV_TOOLS): no player build has it. launcher.log text
+# (launch_log.hpp, and logLine(...) lines) is support text, never drawn.
+SKIP_FILES = {"R2Client.cppm", "Files.cppm", "launch_log.hpp"}
 
 SPEC = re.compile(r"%(?:%|(?:\d+\$)?[-+ #0]*[\d*]*(?:\.[\d*]+)?(?:hh|h|ll|l|j|z|t|L)?[diouxXeEfFgGaAcsp])"
                   r"|\{\{|\}\}|\{\d*(?::[^{}]*)?\}")
@@ -153,7 +154,7 @@ def render(rows, tsv, namespace, dev_rows=(), dev_tsv=None):
 
 # ---- finding UI strings in source -------------------------------------------------------
 # Text that never reaches the screen: includes, asserts, environment and registry names, ids.
-SKIP_LINE = re.compile(r"\b(static_assert|IM_ASSERT|assert|getenv|_wgetenv|GetEnvironmentVariable\w*|PushID|GetID|"
+SKIP_LINE = re.compile(r"\b(logLine|static_assert|IM_ASSERT|assert|getenv|_wgetenv|GetEnvironmentVariable\w*|PushID|GetID|"
                        r"LoadLibrary\w*|GetProcAddress|GetModuleHandle\w*|RegOpenKey\w*|RegGetValue\w*|"
                        r"RegQueryValue\w*|SDL_SetHint|SDL_GetHint|setenv|putenv)\b|^\s*#\s*(include|pragma|define|if|elif)\b")
 JSON_BEFORE = re.compile(r'(\[\s*$|\.(value|contains|at|find|erase|count|emplace|get|starts_with|ends_with)\(\s*$)')

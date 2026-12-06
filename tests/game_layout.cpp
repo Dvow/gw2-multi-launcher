@@ -72,6 +72,12 @@ int main() {
         bool newestSteam{};
         for (const auto &exe : exes) {
             const gw2::Image image(exe);
+            // The folder archive's file opens (ArchiveShareSites): the Chinese client runs only
+            // one game per game folder without them, so every build must resolve all three.
+            const auto share = image.archiveShareSites();
+            require(share.flags[0] && share.flags[1] && share.flags[2] && share.flags[0] != share.flags[1] &&
+                    share.flags[1] != share.flags[2] && share.flags[0] != share.flags[2],
+                exe.string() + ": three distinct folder archive file opens");
             gw2::Layout password;
             try {
                 password = image.resolve(0);
@@ -80,6 +86,12 @@ int main() {
                 continue;
             }
             require(noSteam(password), exe.string() + ": a password layout has no Steam start");
+            // The Chinese client signs in with KongZhong passwords only: no Steam or Epic layout.
+            if (image.patchHost().china) {
+                std::cout << exe.filename().string() << ": Chinese client, password layout and archive sharing found\n";
+                ++supported;
+                continue;
+            }
             const auto steam = image.resolve(1);
             require(hasSteam(steam) || noSteam(steam), exe.string() + ": a partial Steam start");
             std::cout << exe.filename().string() << (hasSteam(steam) ? ": Steam start found\n" : ": no Steam start\n");
@@ -91,16 +103,19 @@ int main() {
             }
         }
         require(supported, "no Gw2-64*.exe in GW2_TEST_GAME_EXES that this launcher signs in to");
-        require(newestSteam, newest.string() + ": the newest build's Steam layout has GW2's Steam start");
-        const auto copy = withoutSteamStart(newest);
-        struct Remove {
-            std::filesystem::path path;
-            ~Remove() {
-                std::error_code ignored;
-                std::filesystem::remove(path, ignored);
-            }
-        } remove{copy};
-        require(noSteam(gw2::Image(copy).resolve(1)), "a changed Steam start still resolves the Steam sign-in");
+        // Global builds only (`newest` is the newest global one): the Chinese client has no Steam.
+        if (!newest.empty()) {
+            require(newestSteam, newest.string() + ": the newest build's Steam layout has GW2's Steam start");
+            const auto copy = withoutSteamStart(newest);
+            struct Remove {
+                std::filesystem::path path;
+                ~Remove() {
+                    std::error_code ignored;
+                    std::filesystem::remove(path, ignored);
+                }
+            } remove{copy};
+            require(noSteam(gw2::Image(copy).resolve(1)), "a changed Steam start still resolves the Steam sign-in");
+        }
         std::cout << "Game layout tests passed (" << supported << " of " << exes.size() << " executables)\n";
         return 0;
     } catch (const std::exception &error) {

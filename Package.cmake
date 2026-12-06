@@ -40,7 +40,17 @@ endif()
 if(NOT GW2_DEB_FILE_NAME)
   set(GW2_DEB_FILE_NAME "gw2-multi-launcher_${PROJECT_VERSION}_amd64")
 endif()
-set(setup_dependencies gw2-multi-launcher ${native_targets} ${steam_setup_depends}
+set(gw2_hwid_targets "")
+set(gw2_hwid_setup_file "")
+set(gw2_hwid_install_delete "")
+set(gw2_hwid_park_file "")
+if(GW2_HWID_HOOK_TARGET AND TARGET "${GW2_HWID_HOOK_TARGET}")
+  list(APPEND gw2_hwid_targets "${GW2_HWID_HOOK_TARGET}")
+  set(gw2_hwid_setup_file "Source: \"${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${GW2_HWID_HOOK_FILE}\"; DestDir: \"{app}\"; Flags: ignoreversion\n")
+  set(gw2_hwid_install_delete "Type: files; Name: \"{app}\\${GW2_HWID_HOOK_FILE}\"\n")
+  set(gw2_hwid_park_file "  ParkInstalledFile('{app}\\${GW2_HWID_HOOK_FILE}');\n")
+endif()
+set(setup_dependencies gw2-multi-launcher ${native_targets} ${gw2_hwid_targets} ${steam_setup_depends}
   proxy/kx_proxy.py proxy/kx_proxy_pipe.py proxy/kx_proxy_linux.py proxy/kx_proxy_tun.py
   src/icons/gw2-multi-launcher.png ${GW2_SETUP_DEPENDS})
 
@@ -49,7 +59,7 @@ if(WIN32)
     set(GW2_SETUP_VERSION_DESCRIPTION "${GW2_PRODUCT_NAME}")
   endif()
   file(REMOVE "${CMAKE_BINARY_DIR}/ThirdPartyNotices.txt")
-  install(TARGETS gw2-multi-launcher ${native_targets} RUNTIME DESTINATION . LIBRARY DESTINATION .)
+  install(TARGETS gw2-multi-launcher ${native_targets} ${gw2_hwid_targets} RUNTIME DESTINATION . LIBRARY DESTINATION .)
   install(PROGRAMS "${GW2_STEAM_EXECUTABLE}" DESTINATION .)
   install(FILES proxy/kx_proxy.py proxy/kx_proxy_pipe.py DESTINATION .)
   set(innosetup_dir "${CMAKE_SOURCE_DIR}/build/tools/Inno Setup 7")
@@ -116,6 +126,7 @@ Source: "@CMAKE_RUNTIME_OUTPUT_DIRECTORY@/@GW2_PROGRAM_FILE@.exe"; DestDir: "{ap
 Source: "@CMAKE_RUNTIME_OUTPUT_DIRECTORY@/@GW2_PROGRAM_FILE@.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@CMAKE_RUNTIME_OUTPUT_DIRECTORY@/@GW2_PROGRAM_FILE@.Host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@CMAKE_RUNTIME_OUTPUT_DIRECTORY@/@GW2_PROGRAM_FILE@.Native.dll"; DestDir: "{app}"; Flags: ignoreversion
+@gw2_hwid_setup_file@
 Source: "@GW2_STEAM_EXECUTABLE@"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@CMAKE_RUNTIME_OUTPUT_DIRECTORY@/kx_proxy.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@CMAKE_RUNTIME_OUTPUT_DIRECTORY@/kx_proxy_pipe.py"; DestDir: "{app}"; Flags: ignoreversion
@@ -126,7 +137,7 @@ Type: files; Name: "{app}\gw2-multi-launcher.bmp"
 Type: files; Name: "{app}\gw2-multi-launcher.png"
 Type: files; Name: "{app}\GW2MultiLauncher.Host.exe"
 Type: files; Name: "{app}\GW2MultiLauncher.Native.dll"
-Type: files; Name: "{app}\steam\@GW2_PROGRAM_FILE@.Steam.exe"
+@gw2_hwid_install_delete@Type: files; Name: "{app}\steam\@GW2_PROGRAM_FILE@.Steam.exe"
 Type: files; Name: "{app}\steam\GW2MultiLauncher.Steam.exe"
 Type: files; Name: "{app}\steam\GW2MultiLauncher.Steam.dll"
 Type: dirifempty; Name: "{app}\steam"
@@ -237,7 +248,7 @@ begin
   ParkInstalledFile('{app}\GW2MultiLauncher.Host.exe');
   ParkInstalledFile('{app}\@GW2_PROGRAM_FILE@.Native.dll');
   ParkInstalledFile('{app}\GW2MultiLauncher.Native.dll');
-  ParkInstalledFile('{app}\@GW2_PROGRAM_FILE@.Steam.exe');
+@gw2_hwid_park_file@  ParkInstalledFile('{app}\@GW2_PROGRAM_FILE@.Steam.exe');
   ParkInstalledFile('{app}\steam\@GW2_PROGRAM_FILE@.Steam.exe');
   ParkInstalledFile('{app}\steam\GW2MultiLauncher.Steam.exe');
   ParkInstalledFile('{app}\steam\GW2MultiLauncher.Steam.dll');

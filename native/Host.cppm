@@ -2,6 +2,7 @@ module;
 #include "proxy_runtime.hpp"
 #include "process_exit.hpp"
 #include "patch_flags.hpp"
+#include "hwid_host.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #include <shlobj.h>
@@ -767,6 +768,55 @@ void ReportFailure(Client &client, HANDLE process, DWORD code) {
     }
 }
 
+// The Chinese client keeps Gw2.dat as a folder of chunk files, guarded by its Lock.dat.
+bool FolderArchive(const std::wstring &folder) {
+    const auto attributes = GetFileAttributesW((folder + L"\\Gw2.dat").c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+// Whether a running game keeps this folder archive from the coming one: `shared` for this
+// helper's games (ShareArchive lets each other in), else one that needs the folder alone.
+bool ArchiveTaken(const std::wstring &folder, bool shared) {
+    Handle lock{CreateFileW((folder + L"\\Gw2.dat\\Lock.dat").c_str(), GENERIC_READ | GENERIC_WRITE,
+        shared ? FILE_SHARE_READ | FILE_SHARE_WRITE : 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    return lock.value == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION;
+}
+// Lets every game this helper starts on a folder archive run beside the others (game module,
+// ArchiveShareSites): before the suspended game runs, its Lock.dat opens become read/write with
+// read and write sharing (3 -> 0x0F), and its chunk opens read-only with read and write sharing,
+// still overlapped (0x23 -> 0x2D). These games start with -shareArchive and do not write game
+// files; a write through a chunk handle would now fail instead of racing another game. Lock.dat
+// then still keeps out a game that wants the folder alone (WeGame's, GW2's own updater).
+void ShareArchive(HANDLE process, const gw2::ArchiveShareSites &sites) {
+    struct Basic {
+        void *exitStatus, *peb;
+        ULONG_PTR affinity, priority, pid, parent;
+    } basic{};
+    using Query = LONG(NTAPI *)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    const auto query = reinterpret_cast<Query>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+    if (!query || query(process, 0, &basic, sizeof(basic), nullptr) < 0 || !basic.peb) throw Failure{1052};
+    std::uintptr_t base{};
+    SIZE_T moved{};
+    // PEB.ImageBaseAddress: set once the executable is mapped, before its first instruction.
+    if (!ReadProcessMemory(process, static_cast<const unsigned char *>(basic.peb) + 0x10, &base, sizeof(base), &moved) ||
+        moved != sizeof(base) || !base)
+        throw Failure{1052};
+    constexpr std::array<std::uint32_t, 3> before{3, 3, 0x23}, after{0x0F, 0x0F, 0x2D};
+    for (std::size_t i = 0; i < sites.flags.size(); ++i) {
+        const auto at = reinterpret_cast<void *>(base + sites.flags[i]);
+        std::uint32_t value{};
+        if (!ReadProcessMemory(process, at, &value, sizeof(value), &moved) || moved != sizeof(value) ||
+            value != before[i])
+            throw Failure{1052};
+        DWORD protection{};
+        if (!VirtualProtectEx(process, at, sizeof(value), PAGE_EXECUTE_READWRITE, &protection)) throw Failure{1052};
+        const bool written = WriteProcessMemory(process, at, &after[i], sizeof(after[i]), &moved) && moved == sizeof(value);
+        DWORD ignored{};
+        VirtualProtectEx(process, at, sizeof(value), protection, &ignored);
+        if (!written) throw Failure{1052};
+    }
+    FlushInstructionCache(process, nullptr, 0);
+}
 // The flags in the player's GW2 Settings.json that stop GW2 from patching (patch_flags.hpp),
 // 0 for none or no file. The folder is found the way the game finds it, so under Wine it is
 // the one in the game's prefix.
@@ -951,72 +1001,53 @@ HANDLE AwaitWeGame(
 // LoadLibrary call loads nothing. This stub passes the path and stores the
 // module address; the thread exit code is not a success signal.
 void LoadModule(HANDLE process, const std::wstring &file) {
-    const auto load = reinterpret_cast<std::uintptr_t>(
-        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
-    if (!load) throw Failure{ERROR_PROC_NOT_FOUND};
-    const auto pathBytes = (file.size() + 1) * sizeof(wchar_t);
-    const auto stubAt = (pathBytes + 15) & ~std::size_t{15};
-    constexpr std::size_t stubBytes = 64;
-    const auto slotAt = (stubAt + stubBytes + 7) & ~std::size_t{7};
-    const auto total = slotAt + sizeof(std::uint64_t);
-    void *remote = VirtualAllocEx(process, nullptr, total, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!remote) throw Failure{GetLastError()};
-    struct Region {
-        HANDLE process;
-        void *address;
-        bool release{};
-        ~Region() {
-            if (release) VirtualFreeEx(process, address, 0, MEM_RELEASE);
-        }
-    } region{process, remote};
-    std::vector<unsigned char> image(total);
-    std::memcpy(image.data(), file.c_str(), pathBytes);
-    auto *stub = image.data() + stubAt;
-    std::size_t n = 0;
-    const auto imm = [&](unsigned char op, std::uintptr_t value) {
-        stub[n++] = 0x48;
-        stub[n++] = op;
-        std::memcpy(stub + n, &value, sizeof(value));
-        n += sizeof(value);
-    };
-    stub[n++] = 0x48;
-    stub[n++] = 0x83;
-    stub[n++] = 0xEC;
-    stub[n++] = 0x28;
-    imm(0xB9, reinterpret_cast<std::uintptr_t>(remote));
-    imm(0xB8, load);
-    stub[n++] = 0xFF;
-    stub[n++] = 0xD0;
-    imm(0xB9, reinterpret_cast<std::uintptr_t>(remote) + slotAt);
-    stub[n++] = 0x48;
-    stub[n++] = 0x89;
-    stub[n++] = 0x01;
-    stub[n++] = 0x48;
-    stub[n++] = 0x83;
-    stub[n++] = 0xC4;
-    stub[n++] = 0x28;
-    stub[n++] = 0xC3;
-    if (n > stubBytes) throw Failure{ERROR_INVALID_PARAMETER};
-    SIZE_T transferred{};
-    if (!WriteProcessMemory(process, remote, image.data(), total, &transferred) || transferred != total)
-        throw Failure{GetLastError()};
-    Handle thread{CreateRemoteThread(process, nullptr, 0,
-        reinterpret_cast<LPTHREAD_START_ROUTINE>(static_cast<unsigned char *>(remote) + stubAt), nullptr, 0,
-        nullptr)};
-    if (!thread.value) throw Failure{GetLastError()};
-    // Wait for the load itself, however long a scan of the fresh copy or a busy game makes it:
-    // it goes on either way, and failing first left the game unsigned. Kill ends the game.
-    const HANDLE waits[]{thread.value, process};
-    const auto waited = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-    if (waited == WAIT_OBJECT_0 + 1) throw Failure{ERROR_PROCESS_ABORTED};
-    if (waited != WAIT_OBJECT_0) throw Failure{GetLastError()};
-    region.release = true;
-    std::uint64_t module{};
-    if (!ReadProcessMemory(process, static_cast<unsigned char *>(remote) + slotAt, &module, sizeof(module),
-            &transferred) ||
-        transferred != sizeof(module) || module < 0x10000)
-        throw Failure{ERROR_MOD_NOT_FOUND};
+    DWORD error{};
+    if (!gw2_hwid_host::loadRemoteModule(process, file, error)) throw Failure{error};
 }
+// The launcher passes a seed-free v2 HWID profile in the private helper environment. It is
+// removed from this process before any child starts, so neither GW2 nor the Steam helper can
+// read it. The profile travels to the hook through a current-user named mapping whose random
+// token is also the staged DLL's file name; the game receives no profile environment variable.
+std::string TakeHwidProfile() {
+    std::string profile;
+#ifdef GW2_HWID_PROFILE_ENV
+    const auto size = GetEnvironmentVariableA(GW2_HWID_PROFILE_ENV, nullptr, 0);
+    if (size > 1 && size <= 16385) {
+        profile.resize(size - 1);
+        const auto read = GetEnvironmentVariableA(GW2_HWID_PROFILE_ENV, profile.data(), size);
+        if (read != size - 1) profile.clear();
+    }
+    SetEnvironmentVariableA(GW2_HWID_PROFILE_ENV, nullptr);
+#endif
+    return profile;
+}
+#ifdef GW2_HAS_HWID_HOOK
+class HwidInjection {
+    gw2_hwid_host::HwidSession session_;
+
+  public:
+    explicit HwidInjection(std::string profile)
+        : session_(std::move(profile), GW2_HWID_HOOK_DLL_W, GW2_HWID_HOOK_PREFIX_W) {}
+    HwidInjection(const HwidInjection &) = delete;
+    HwidInjection &operator=(const HwidInjection &) = delete;
+    bool requested() const noexcept { return session_.requested(); }
+    bool prepare(std::uint32_t *subcodeOut = nullptr) noexcept { return session_.prepare(subcodeOut); }
+    bool injectOrTerminate(HANDLE process, std::uint32_t &diagnosticDetailOut,
+        ULONGLONG startTick) noexcept {
+        return session_.injectOrTerminate(process, diagnosticDetailOut, startTick);
+    }
+    void cleanup() noexcept { session_.cleanup(); }
+};
+#else
+class HwidInjection {
+  public:
+    explicit HwidInjection(std::string) {}
+    bool requested() const noexcept { return false; }
+    bool prepare(std::uint32_t * = nullptr) noexcept { return false; }
+    bool injectOrTerminate(HANDLE, std::uint32_t &, ULONGLONG) noexcept { return false; }
+    void cleanup() noexcept {}
+};
+#endif
 struct Launch {
     // manual: operation 4 leaves sign-in, agreements, and Play to the player, without a deadline.
     enum Phase { starting = 1, signingIn, launching, running, registration = 9, agreement,
@@ -1295,6 +1326,8 @@ void OpenInput(Handle &input, const char *path) {
 extern "C" int main(int argc, char **argv) {
     if (argc != 1 && (argc != 3 || strcmp(argv[1], "--input"))) return 2;
     Client client;
+    // Consumed before any child process exists; the game and Steam helper never see it.
+    HwidInjection hwid(TakeHwidProfile());
     Handle process, input;
     // A launcher closed before its game: wait for the game, then record when it closed. Destroyed
     // after the proxy session, bridge and copies, which keep their own order.
@@ -1330,9 +1363,17 @@ extern "C" int main(int argc, char **argv) {
             Update(executable, folder, client, older);
             return 0;
         }
+        // A Chinese client's folder archive: this helper's games open it shared (ShareArchive).
+        // A build whose file opens moved starts unchanged, one game per folder as before.
+        const bool folderArchive = FolderArchive(folder);
+        std::optional<gw2::ArchiveShareSites> share;
         try {
-            client.layout =
-                gw2::Image(std::filesystem::path(executable)).resolve(operation == 2 || operation == 3 ? operation - 1 : 0);
+            const gw2::Image image{std::filesystem::path(executable)};
+            client.layout = image.resolve(operation == 2 || operation == 3 ? operation - 1 : 0);
+            if (folderArchive && !wegame) try {
+                    share = image.archiveShareSites();
+                } catch (...) {
+                }
         } catch (...) {
             throw Failure{1103};
         }
@@ -1376,6 +1417,11 @@ extern "C" int main(int argc, char **argv) {
         Handle existing{OpenMutexW(SYNCHRONIZE, FALSE, L"AN-Mutex-Window-Guild Wars 2")};
         if (existing.value) throw Failure{1002};
         if (GetLastError() != ERROR_FILE_NOT_FOUND) throw Failure{GetLastError()};
+        // A game that keeps the folder archive to itself stops every other game on that folder
+        // inside GW2 (an error box, or a patch window stuck at 0 KB). Say so before starting one.
+        // WeGame's game cannot be changed, so it needs the folder free; this helper's games
+        // only need it free of such a game.
+        if (folderArchive && ArchiveTaken(folder, !wegame)) throw Failure{wegame ? 1051u : 1050u};
         reader.start(operation);
         if (!Control(client)) return 0;
         if (control.load() & 8) {
@@ -1400,29 +1446,61 @@ extern "C" int main(int argc, char **argv) {
         STARTUPINFOW startup{sizeof(startup)};
         startup.dwFlags = STARTF_USESHOWWINDOW;
         startup.wShowWindow = client.hide ? SW_HIDE : SW_SHOWNORMAL;
+        // Early injection is Windows-only and never part of WeGame's or Wine's launch path.
+        // Fail-closed: whenever a profile is present on Windows, prepare() must succeed before
+        // CreateProcessW and injectOrTerminate() must succeed before ResumeThread.
+        const bool hwidRequested = !WineHost() && hwid.requested();
+        const ULONGLONG hwidStartTick = hwidRequested ? GetTickCount64() : 0;
+        if (hwidRequested) {
+            std::uint32_t prepSub{};
+            if (!hwid.prepare(&prepSub)) {
+                const ULONGLONG now = GetTickCount64();
+                Report(18, gw2::launch_log::packLaunchCheck(
+                    gw2::launch_log::LaunchCheckKind::prepareFailed, prepSub,
+                    now >= hwidStartTick ? (now - hwidStartTick) : 0));
+                throw Failure{gw2_hwid_host::kLaunchGateFailureCode};
+            }
+        }
+        const bool suspended = proxied || share || hwidRequested;
         PROCESS_INFORMATION info{};
         // No pipe handles inherited by GW2: only this helper can read account secrets.
+        // Suspended while the archive's file opens are set, while the hook loads, or until the
+        // proxy runs.
         if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                proxied ? CREATE_SUSPENDED : 0, nullptr,
-                folder.c_str(), &startup, &info))
+                suspended ? CREATE_SUSPENDED : 0, nullptr, folder.c_str(), &startup, &info))
             throw Failure{GetLastError()};
         process.value = info.hProcess;
         gameProcess.store(process.value);
         KillGame();
         Handle primaryThread{info.hThread};
         client.pid = info.dwProcessId;
+        if (share) {
+            try {
+                ShareArchive(process.value, *share);
+            } catch (const Failure &) {
+                TerminateProcess(process.value, ERROR_PROCESS_ABORTED);
+                throw;
+            }
+        }
         Report(1, client.pid); // Starting: detail identifies the game, not this helper.
+        std::uint32_t hwidDiagDetail{};
+        if (hwidRequested && !hwid.injectOrTerminate(process.value, hwidDiagDetail, hwidStartTick)) {
+            Report(18, hwidDiagDetail);
+            throw Failure{gw2_hwid_host::kLaunchGateFailureCode};
+        }
         if (proxied) {
             proxySession.start(process.value, client.pid, mitmdump, proxyScript, proxyConfig.bytes,
                 [&] { return !(control.load() & 1) || (control.load() & (8 | 32)) ||
                     WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT; },
                 [](DWORD code) { Report(6, code); });
             proxyConfig = {};
-            if (ResumeThread(primaryThread.value) == static_cast<DWORD>(-1)) {
-                TerminateProcess(process.value, ERROR_PROCESS_ABORTED);
-                throw Failure{1020};
-            }
         }
+        if (suspended && ResumeThread(primaryThread.value) == static_cast<DWORD>(-1)) {
+            const auto error = GetLastError();
+            TerminateProcess(process.value, error);
+            throw Failure{proxied ? 1020u : error};
+        }
+        if (hwidRequested) Report(18, hwidDiagDetail);
         Launch{client, process.value, operation, {}, std::move(dlls), copies}.run();
     } catch (const gw2_proxy::Failure &failure) {
         ReportFailure(client, process.value, failure.code);
